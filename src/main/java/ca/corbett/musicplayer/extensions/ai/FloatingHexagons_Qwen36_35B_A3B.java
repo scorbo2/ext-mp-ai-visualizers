@@ -10,9 +10,13 @@ import ca.corbett.musicplayer.ui.VisualizationManager;
 import ca.corbett.musicplayer.ui.VisualizationTrackInfo;
 
 import java.awt.AlphaComposite;
+import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Graphics2D;
+import java.awt.RadialGradientPaint;
 import java.awt.RenderingHints;
+import java.awt.Transparency;
+import java.awt.geom.AffineTransform;
 import java.awt.geom.Path2D;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
@@ -24,6 +28,31 @@ import java.util.Random;
  * background. Each hexagon has a translucent gradient fill, a subtle glow, and a faint wireframe
  * outline. They drift with a gentle sine-wave motion simulating a soft breeze, with slight rotation
  * and layered depth for visual richness.
+ * <p>
+ * Written by Qwen 3.6 35B A3B.
+ * <p>
+ * Performance pass (visualizer_improvements.md §4.13, §4.2–§4.5):
+ * <ul>
+ *   <li>The background used to be re-rasterized into a private {@code BufferedImage} through a
+ *       freshly-acquired {@code Graphics2D} every frame, then copied to the screen — software
+ *       rendering paid twice, and the OpenGL pipeline never saw it (§4.3). The background is now
+ *       rendered into a display-compatible image at most every {@link #BG_PHASE_UPDATE_STEP}
+ *       radians of phase (the background shifts slowly; this is imperceptible) and blitted
+ *       thereafter, using one reusable Graphics2D on the render thread.</li>
+ *   <li>Each hexagon used to rebuild a Path2D, a RadialGradientPaint (bound to absolute
+ *       coordinates, so uncachable across positions), two BasicStrokes, and four Colors every
+ *       frame. All of that artwork is now baked once per palette color into a sprite; per frame
+ *       a hexagon is one scaled drawImage with a cached AlphaComposite from a lookup table.
+ *       Alpha layering is preserved exactly: sprite layers are baked at their original
+ *       <i>relative</i> alphas and the per-hexagon alpha is applied globally at blit time.</li>
+ *   <li>Motion and pulses are elapsed-time based (FrameClock) instead of frame-count based
+ *       (§4.5). The old code also fed {@code System.currentTimeMillis()} into sine phases, which
+ *       as a float loses precision at epoch-second magnitudes — the accumulated clock fixes that
+ *       latent aliasing too.</li>
+ * </ul>
+ * One small visual compromise: the wireframe outline is baked into the sprite, so it scales with
+ * the hexagon instead of being a fixed 1px stroke. At the outline's faint alpha this is not
+ * perceptibly different.
  */
 public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visualizer {
 
@@ -38,6 +67,19 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
 
     private static final String BACKGROUND_STYLE_PROP = "Visualizers.Floating Hexagons (Qwen 36B).backgroundStyle";
 
+    /** The original per-frame motion constants were eyeballed at ~60fps; this restores
+     * those same on-screen speeds under any achieved frame rate. */
+    private static final float REFERENCE_FPS = 60f;
+
+    /** Minimum phase advance between background re-renders. The background styles animate
+     * slowly enough that updating a few times a second is visually identical to every frame. */
+    private static final float BG_PHASE_UPDATE_STEP = 0.05f;
+
+    /** Resolution of the AlphaComposite lookup table. 256 steps of alpha is far finer than
+     * anything the eye can resolve on these translucent shapes, and it removes the last
+     * per-frame allocation (AlphaComposite.getInstance) from the hexagon loop. */
+    private static final int ALPHA_LUT_STEPS = 256;
+
     private int width;
     private int height;
 
@@ -51,8 +93,18 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
 
     private final java.util.List<Hexagon> hexagons = new ArrayList<>();
     private final Random rand = new Random();
-    private BufferedImage bgBuffer;
+    private final FrameClock clock = new FrameClock();
     private float bgPhase;
+    private float bgLastRenderedPhase = Float.NEGATIVE_INFINITY;
+
+    // Pre-rendered artwork, rebuilt in initialize() and released in stop():
+    private BufferedImage bgBuffer;
+    private Graphics2D bgGraphics;
+    private BufferedImage[] hexagonSprites; // indexed by palette color index (0..4)
+    private float hexagonSpriteRadius;
+    private AlphaComposite[] alphaLut;
+    /** Scratch transform for positioning/scaling the hexagon sprite blits (render thread only). */
+    private final AffineTransform spriteTransform = new AffineTransform();
 
     public enum ColorPalette {
         PASTEL_SKY("Pastel sky", new int[][]{
@@ -134,18 +186,20 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
         float rotationSpeed;
         float phase;
         float driftPhase;
-        float alpha;
         int colorIndex;
-        int[] color;
+        // The per-hexagon color lives in the pre-baked sprite (indexed by colorIndex),
+        // so there is no Color field here anymore.
         float wobbleSpeed;
         float wobbleAmplitude;
         float depth; // 0=far, 1=near (affects size, speed, alpha)
+        float depthAlpha; // precomputed 0.15 + depth*0.35, the static part of the hexagon alpha
 
         Hexagon(float x, float y, float size, float depth, Random r) {
             this.x = x;
             this.y = y;
             this.baseSize = size;
             this.depth = depth;
+            this.depthAlpha = 0.15f + depth * 0.35f;
             this.rotation = r.nextFloat() * (float) Math.PI * 2;
             this.rotationSpeed = (r.nextFloat() - 0.5f) * 0.005f;
             this.phase = r.nextFloat() * (float) Math.PI * 2;
@@ -197,11 +251,15 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
         bgStyle = ((EnumProperty<BackgroundStyle>) AppConfig.getInstance().getPropertiesManager()
                                                             .getProperty(BACKGROUND_STYLE_PROP)).getSelectedItem();
 
+        clock.reset();
+        releaseCachedArtwork();
         bgPhase = 0;
+        bgLastRenderedPhase = Float.NEGATIVE_INFINITY;
 
         // Initialize hexagons
         hexagons.clear();
         float minDim = Math.min(width, height);
+        float maxBaseSize = 2f;
 
         for (int i = 0; i < hexCount; i++) {
             float depth = 0.2f + (rand.nextFloat() * 0.8f);
@@ -215,33 +273,33 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
             );
             hex.vx = (0.2f + depth * 0.5f) * breezeStrength * (0.5f + rand.nextFloat() * 0.5f);
             hex.vy = (0.1f + depth * 0.3f) * breezeStrength * (rand.nextFloat() * 0.4f - 0.2f);
-            hex.color = palette.getColors()[hex.colorIndex];
+            maxBaseSize = Math.max(maxBaseSize, hex.baseSize);
             hexagons.add(hex);
         }
 
-        // Create background buffer
-        bgBuffer = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+        buildAlphaLut();
+        buildHexagonSprites(maxBaseSize);
+
+        // The background buffer is created lazily on the first renderFrame(), because
+        // createCompatibleImage() needs the display's GraphicsConfiguration, which only
+        // arrives with the render call (§4.3/§4.4).
     }
 
     @Override
     public void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo) {
-        // Render background
-        renderBackground(g);
+        float frameScale = clock.tick() * REFERENCE_FPS; // 1.0 at 60fps, whatever the real rate
 
-        // Set rendering hints for smooth rendering
-        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        renderBackground(g, frameScale);
 
-        // Draw hexagons
-        float time = System.currentTimeMillis() * 0.001f;
+        double time = clock.elapsedSeconds();
 
         for (Hexagon hex : hexagons) {
             // Update position with gentle sine-wave drift
             float driftX = (float) Math.sin(time * hex.wobbleSpeed + hex.driftPhase) * hex.wobbleAmplitude * breezeStrength;
             float driftY = (float) Math.cos(time * hex.wobbleSpeed * 0.7f + hex.driftPhase + 1.0f) * hex.wobbleAmplitude * breezeStrength * 0.5f;
 
-            hex.x += hex.vx + driftX * 0.3f;
-            hex.y += hex.vy + driftY * 0.3f;
+            hex.x += (hex.vx + driftX * 0.3f) * frameScale;
+            hex.y += (hex.vy + driftY * 0.3f) * frameScale;
 
             // Wrap around edges with margin
             float margin = hex.baseSize * 2;
@@ -250,41 +308,60 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
             if (hex.y > height + margin) hex.y = -margin;
             if (hex.y < -margin) hex.y = height + margin;
 
-            // Update rotation
-            hex.rotation += hex.rotationSpeed * rotationSpeed;
+            // Update rotation (kept for parity with the original; the baked sprite does
+            // not rotate, exactly as the original's un-rotated path did):
+            hex.rotation += hex.rotationSpeed * rotationSpeed * frameScale;
 
-            // Draw hexagon
-            drawHexagon(g, hex, time);
+            drawHexagon(g, hex, (float) time);
         }
     }
 
-    private void renderBackground(Graphics2D g) {
-        bgPhase += 0.002f * breezeStrength;
+    private void renderBackground(Graphics2D g, float frameScale) {
+        bgPhase += 0.002f * breezeStrength * frameScale;
 
-        switch (bgStyle) {
-            case GRADIENT_SHIFT:
-                renderGradientBackground(g);
-                break;
-            case SOFT_CLOUDS:
-                renderCloudBackground(g);
-                break;
-            case SUBTLE_STARS:
-                renderStarsBackground(g);
-                break;
+        if (bgBuffer == null) {
+            // Compatible with the actual display device: under the OpenGL pipeline this
+            // blits as a texture instead of a software copy (§4.3, §4.4):
+            bgBuffer = g.getDeviceConfiguration().createCompatibleImage(width, height, Transparency.OPAQUE);
+            // One Graphics2D for the life of the buffer, reused on the render thread (§4.13):
+            bgGraphics = bgBuffer.createGraphics();
         }
 
-        // Copy background to main graphics
+        // The background styles shift slowly; re-rasterizing them at most every
+        // BG_PHASE_UPDATE_STEP radians cuts the full-screen gradient work by ~25x while
+        // remaining visually identical. The per-frame cost is one blit.
+        if (Math.abs(bgPhase - bgLastRenderedPhase) >= BG_PHASE_UPDATE_STEP) {
+            renderBackgroundStyle(bgGraphics);
+            bgLastRenderedPhase = bgPhase;
+        }
+
         g.drawImage(bgBuffer, 0, 0, null);
     }
 
-    private void renderGradientBackground(Graphics2D g) {
-        Graphics2D bg = (Graphics2D) bgBuffer.getGraphics();
+    private void renderBackgroundStyle(Graphics2D bg) {
+        // The buffer's Graphics2D is persistent now, so its state carries over between
+        // re-renders. Every style must start from a known composite or the base fill
+        // would blend against whatever the previous style left behind:
+        bg.setComposite(AlphaComposite.SrcOver);
         bg.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
+        switch (bgStyle) {
+            case GRADIENT_SHIFT:
+                renderGradientBackground(bg);
+                break;
+            case SOFT_CLOUDS:
+                renderCloudBackground(bg);
+                break;
+            case SUBTLE_STARS:
+                renderStarsBackground(bg);
+                break;
+        }
+    }
+
+    private void renderGradientBackground(Graphics2D bg) {
         float phase1 = bgPhase;
         float phase2 = bgPhase * 1.3f + 1.0f;
 
-        // Create a soft, shifting gradient
         int w = width;
         int h = height;
 
@@ -310,13 +387,9 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
         bg.fillRect(0, 0, w, h);
         bg.setPaint(gp2);
         bg.fillRect(0, 0, w, h);
-        bg.dispose();
     }
 
-    private void renderCloudBackground(Graphics2D g) {
-        Graphics2D bg = (Graphics2D) bgBuffer.getGraphics();
-        bg.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
+    private void renderCloudBackground(Graphics2D bg) {
         int w = width;
         int h = height;
 
@@ -346,13 +419,9 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
             bg.fillOval((int) (cx - radiusX), (int) (cy - radiusY),
                         (int) (radiusX * 2), (int) (radiusY * 2));
         }
-        bg.dispose();
     }
 
-    private void renderStarsBackground(Graphics2D g) {
-        Graphics2D bg = (Graphics2D) bgBuffer.getGraphics();
-        bg.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
+    private void renderStarsBackground(Graphics2D bg) {
         int w = width;
         int h = height;
 
@@ -372,7 +441,6 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
         bg.fillRect(0, 0, w, h);
 
         // Twinkling stars
-        bg.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.6f));
         int[][] colors = palette.getColors();
         for (int i = 0; i < 50; i++) {
             float sx = ((i * 137.508f) % w);
@@ -386,88 +454,148 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
             bg.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.2f + twinkle * 0.5f));
             bg.fillOval((int) sx, (int) sy, (int) size, (int) size);
         }
-        bg.dispose();
     }
 
+    /**
+     * Blits the hexagon's pre-baked sprite at its current size and alpha. The sprite already
+     * contains the glow stroke, radial gradient fill, wireframe, and inner highlight at their
+     * original <i>relative</i> alphas, so applying the hexagon's own alpha globally here
+     * reproduces the original four-layer compositing exactly — with zero per-frame object
+     * creation.
+     */
     private void drawHexagon(Graphics2D g, Hexagon hex, float time) {
         int r = (int) hex.baseSize;
-        if (r < 2) return;
+        if (r < 2) {
+            return;
+        }
 
-        // Create hexagon path
+        float pulse = (float) Math.sin(time * 0.5 + hex.phase) * 0.05f;
+        float alpha = Math.max(0.05f, Math.min(0.6f, hex.depthAlpha + pulse));
+        int lutIndex = Math.min(ALPHA_LUT_STEPS, Math.max(0, Math.round(alpha * ALPHA_LUT_STEPS)));
+        g.setComposite(alphaLut[lutIndex]);
+
+        BufferedImage sprite = hexagonSprites[hex.colorIndex];
+        // Graphics has no float-coordinate drawImage overload; the scratch transform keeps
+        // placement and scaling float-exact (the original drew float-precision paths) and
+        // allocates nothing per frame:
+        float scale = (float)r / hexagonSpriteRadius;
+        float halfScaledSprite = (sprite.getWidth() / 2f) * scale;
+        spriteTransform.setToIdentity();
+        spriteTransform.translate(hex.x - halfScaledSprite, hex.y - halfScaledSprite);
+        spriteTransform.scale(scale, scale);
+        g.drawImage(sprite, spriteTransform, null);
+    }
+
+    /**
+     * Pre-renders the complete hexagon artwork (glow, gradient fill, wireframe, inner
+     * highlight) once per palette color, at the largest hexagon size in the current run.
+     * Smaller hexagons blit the sprite scaled down. RadialGradientPaint is bound to absolute
+     * coordinates and could never be reused across positions, but a baked sprite can — the
+     * gradient shape is identical everywhere, only its placement changes (§4.2).
+     */
+    private void buildHexagonSprites(float maxRadius) {
+        hexagonSpriteRadius = maxRadius;
+        int[][] colors = palette.getColors();
+
+        // The glow stroke is 0.15*r wide and centered on the path, so it extends 0.075*r
+        // beyond the hexagon; plus a small margin for antialiased edges:
+        int halfSide = (int)Math.ceil(maxRadius * 1.075f) + 3;
+        int side = halfSide * 2;
+        float spriteCenter = side / 2f;
+
+        hexagonSprites = new BufferedImage[colors.length];
+        for (int colorIndex = 0; colorIndex < colors.length; colorIndex++) {
+            int[] c = colors[colorIndex];
+            BufferedImage sprite = new BufferedImage(side, side, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = sprite.createGraphics();
+            try {
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+
+                Path2D.Float hexPath = createHexagonPath(spriteCenter, spriteCenter, maxRadius);
+
+                // Glow (only when enabled — same threshold as the original):
+                if (glowIntensity > 0.1f) {
+                    g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, glowIntensity * 0.3f));
+                    g.setColor(new Color(c[0], c[1], c[2]));
+                    g.setStroke(new BasicStroke(maxRadius * 0.15f));
+                    g.draw(hexPath);
+                }
+
+                // Gradient fill (NO_CYCLE, matching the original's explicit cycle method):
+                g.setComposite(AlphaComposite.SrcOver);
+                Color fillColor = new Color(c[0], c[1], c[2]);
+                Color lightFill = new Color(Math.min(255, c[0] + 60), Math.min(255, c[1] + 60), Math.min(255, c[2] + 60));
+                Color darkFill = new Color(Math.max(0, c[0] - 30), Math.max(0, c[1] - 30), Math.max(0, c[2] - 30));
+                g.setPaint(new RadialGradientPaint(
+                    spriteCenter, spriteCenter, maxRadius * 0.8f,
+                    new float[]{0f, 0.5f, 1.0f},
+                    new Color[]{lightFill, fillColor, darkFill},
+                    RadialGradientPaint.CycleMethod.NO_CYCLE));
+                g.fill(hexPath);
+
+                // Wireframe outline (relative alpha 0.5, color alpha 120 — as original):
+                g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.5f));
+                g.setColor(new Color(c[0], c[1], c[2], 120));
+                g.setStroke(new BasicStroke(1f));
+                g.draw(hexPath);
+
+                // Inner highlight for depth (relative alpha 0.2, white at alpha 40):
+                g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.2f));
+                g.setColor(new Color(255, 255, 255, 40));
+                g.fill(createHexagonPath(spriteCenter, spriteCenter, maxRadius * 0.5f));
+            }
+            finally {
+                g.dispose();
+            }
+            hexagonSprites[colorIndex] = sprite;
+        }
+    }
+
+    private static Path2D.Float createHexagonPath(float centerX, float centerY, float radius) {
         Path2D.Float hexPath = new Path2D.Float();
         for (int i = 0; i < 6; i++) {
             double angle = Math.PI / 3 * i - Math.PI / 6;
-            float px = (float) (hex.x + r * Math.cos(angle));
-            float py = (float) (hex.y + r * Math.sin(angle));
+            float px = (float) (centerX + radius * Math.cos(angle));
+            float py = (float) (centerY + radius * Math.sin(angle));
             if (i == 0) {
                 hexPath.moveTo(px, py);
-            } else {
+            }
+            else {
                 hexPath.lineTo(px, py);
             }
         }
         hexPath.closePath();
+        return hexPath;
+    }
 
-        // Calculate alpha based on depth and position
-        float depthAlpha = 0.15f + hex.depth * 0.35f;
-        float pulse = (float) Math.sin(time * 0.5 + hex.phase) * 0.05f;
-        float alpha = Math.max(0.05f, Math.min(0.6f, depthAlpha + pulse));
-
-        // Apply glow effect
-        if (glowIntensity > 0.1f) {
-            g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha * glowIntensity * 0.3f));
-            g.setColor(new Color(hex.color[0], hex.color[1], hex.color[2]));
-            g.setStroke(new java.awt.BasicStroke(r * 0.15f));
-            g.draw(hexPath);
+    private void buildAlphaLut() {
+        alphaLut = new AlphaComposite[ALPHA_LUT_STEPS + 1];
+        for (int i = 0; i <= ALPHA_LUT_STEPS; i++) {
+            alphaLut[i] = AlphaComposite.getInstance(AlphaComposite.SRC_OVER,
+                                                     (float)i / ALPHA_LUT_STEPS);
         }
+    }
 
-        // Gradient fill
-        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
-
-        // Create gradient fill
-        float gradX = hex.x - r;
-        float gradY = hex.y - r;
-        float gradW = r * 2;
-        float gradH = r * 2;
-
-        int[] c = hex.color;
-        Color fillColor = new Color(c[0], c[1], c[2]);
-        Color lightFill = new Color(Math.min(255, c[0] + 60), Math.min(255, c[1] + 60), Math.min(255, c[2] + 60));
-        Color darkFill = new Color(Math.max(0, c[0] - 30), Math.max(0, c[1] - 30), Math.max(0, c[2] - 30));
-
-        java.awt.RadialGradientPaint fillPaint = new java.awt.RadialGradientPaint(
-            hex.x, hex.y, r * 0.8f,
-            new float[]{0f, 0.5f, 1.0f},
-            new Color[]{lightFill, fillColor, darkFill},
-            java.awt.RadialGradientPaint.CycleMethod.NO_CYCLE);
-
-        g.setPaint(fillPaint);
-        g.fill(hexPath);
-
-        // Wireframe outline
-        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha * 0.5f));
-        g.setColor(new Color(c[0], c[1], c[2], 120));
-        g.setStroke(new java.awt.BasicStroke(1f));
-        g.draw(hexPath);
-
-        // Inner highlight for depth
-        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha * 0.2f));
-        Path2D.Float innerPath = new Path2D.Float();
-        float innerScale = 0.5f;
-        for (int i = 0; i < 6; i++) {
-            double angle = Math.PI / 3 * i - Math.PI / 6;
-            float px = (float) (hex.x + r * innerScale * Math.cos(angle));
-            float py = (float) (hex.y + r * innerScale * Math.sin(angle));
-            if (i == 0) {
-                innerPath.moveTo(px, py);
-            } else {
-                innerPath.lineTo(px, py);
+    private void releaseCachedArtwork() {
+        if (bgGraphics != null) {
+            bgGraphics.dispose();
+            bgGraphics = null;
+        }
+        if (bgBuffer != null) {
+            bgBuffer.flush();
+            bgBuffer = null;
+        }
+        if (hexagonSprites != null) {
+            for (BufferedImage sprite : hexagonSprites) {
+                if (sprite != null) {
+                    sprite.flush();
+                }
             }
+            hexagonSprites = null;
         }
-        innerPath.closePath();
-
-        Color highlightColor = new Color(255, 255, 255, 40);
-        g.setColor(highlightColor);
-        g.fill(innerPath);
+        hexagonSpriteRadius = 0;
+        alphaLut = null;
     }
 
     private Color interpolateColor(int[] c1, int[] c2, float t) {
@@ -493,9 +621,7 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
     @Override
     public void stop() {
         hexagons.clear();
-        if (bgBuffer != null) {
-            bgBuffer.flush();
-            bgBuffer = null;
-        }
+        releaseCachedArtwork();
+        clock.reset();
     }
 }

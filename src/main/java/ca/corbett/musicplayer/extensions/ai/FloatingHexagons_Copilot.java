@@ -15,7 +15,8 @@ import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.Polygon;
 import java.awt.RadialGradientPaint;
-import java.awt.geom.Point2D;
+import java.awt.geom.AffineTransform;
+import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -25,6 +26,17 @@ import java.util.Random;
  * with an animated, visually impressive dynamic background featuring pulsing gradients
  * and glowing effects.
  * This was written by GitHub Copilot / Claude Sonnet 4.6.
+ * <p>
+ * Performance pass (visualizer_improvements.md §4.13): the two pulsing radial gradients
+ * and every hexagon's fill/outline artwork are pre-rendered into cached images once in
+ * initialize(), so the render loop is black-fill + image blits only — no per-frame
+ * gradient rasterization, no per-frame Color/Polygon/Paint allocations. Motion is
+ * elapsed-time based (FrameClock) rather than frame-count based.
+ * <p>
+ * One deliberate visual compromise: the gradient layers pulse in intensity (via global
+ * alpha) instead of shifting hue, because hue-shifting would require re-rasterizing the
+ * full gradient every frame, which is exactly the cost we removed. At these low alphas
+ * over a dark background the two are very hard to tell apart.
  */
 public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
 
@@ -36,7 +48,24 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
     private static final String speedPropName = "Visualizers.Floating Hexagons (copilot).speed";
     private static final String opacityPropName = "Visualizers.Floating Hexagons (copilot).opacity";
 
+    /** The original per-frame motion constants were eyeballed at ~60fps; this restores
+     * those same on-screen speeds under any achieved frame rate. */
+    private static final float REFERENCE_FPS = 60f;
+    private static final float TWO_PI = (float) (Math.PI * 2.0);
+
+    /** Floor for the gradient layers' intensity pulse. The pre-rendered layers use the
+     * brightest (pulse=1) colors, so alpha modulates between this floor and 1.0 — the
+     * layers never fully disappear, matching the original's always-visible base glow. */
+    private static final float GRADIENT_PULSE_FLOOR = 0.45f;
+
+    /** Lookup table of background-glow colors indexed by pulse intensity, so the render
+     * loop never allocates a Color. Built once at class-load; intensity-only dependent. */
+    private static final int GLOW_LUT_SIZE = 64;
+    private static final Color[] GLOW_COLORS = buildGlowColorLut();
+
     private static final Random RANDOM = new Random();
+
+    private final FrameClock clock = new FrameClock();
 
     private Color hexagonColor;
     private int count;
@@ -49,6 +78,17 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
     private int height;
     private float backgroundPhase = 0f;
     private final List<BackgroundGlow> backgroundGlows = new ArrayList<>();
+
+    // Pre-rendered artwork, rebuilt in initialize() and released in stop():
+    private BufferedImage gradientLayerPrimary;
+    private BufferedImage gradientLayerSecondary;
+    private float primaryLayerMaxRadius;
+    private float secondaryLayerMaxRadius;
+    private float centerX;
+    private float centerY;
+    private float maxDistanceFromCenter;
+    /** Scratch transform for positioning/scaling the gradient layer blits (render thread only). */
+    private final AffineTransform layerTransform = new AffineTransform();
 
     public FloatingHexagons_Copilot() {
         super(NAME);
@@ -96,11 +136,21 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
         }
         minSize = Math.max(4, minSize);
         maxSize = Math.max(minSize, maxSize);
+
+        clock.reset();
+        releaseCachedArtwork();
         hexagons.clear();
         backgroundGlows.clear();
+        backgroundPhase = 0f;
+
+        centerX = width / 2f;
+        centerY = height / 2f;
+        maxDistanceFromCenter = (float)Math.sqrt(centerX * centerX + centerY * centerY);
 
         for (int i = 0; i < count; i++) {
-            hexagons.add(createHexagon());
+            FloatingHexagon hexagon = createHexagon();
+            hexagon.sprite = renderHexagonSprite(hexagon);
+            hexagons.add(hexagon);
         }
 
         for (int i = 0; i < 3; i++) {
@@ -110,52 +160,46 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
                 0.003f + RANDOM.nextFloat() * 0.007f
             ));
         }
+
+        buildGradientLayers();
     }
 
     @Override
     public void renderFrame(Graphics2D graphics, VisualizationTrackInfo trackInfo) {
-        drawAnimatedBackground(graphics);
+        float frameScale = clock.tick() * REFERENCE_FPS; // 1.0 at 60fps, whatever the real rate
+
+        drawAnimatedBackground(graphics, frameScale);
         graphics.setComposite(AlphaComposite.SrcOver);
 
         for (FloatingHexagon hexagon : hexagons) {
-            graphics.setColor(new Color(
-                hexagonColor.getRed(),
-                hexagonColor.getGreen(),
-                hexagonColor.getBlue(),
-                clamp(Math.round(255.0f * opacity * hexagon.alphaScale), 0, 255)));
-            Polygon polygon = createHexagonPolygon(hexagon.x, hexagon.y, hexagon.size);
-            graphics.fillPolygon(polygon);
+            int halfSprite = hexagon.size + 1; // sprite side is 2*size+2, artwork centered
+            graphics.drawImage(hexagon.sprite,
+                               Math.round(hexagon.x) - halfSprite,
+                               Math.round(hexagon.y) - halfSprite,
+                               null);
 
-            graphics.setColor(new Color(
-                255,
-                255,
-                255,
-                clamp(Math.round(255.0f * opacity * 0.45f * hexagon.alphaScale), 0, 255)));
-            graphics.drawPolygon(polygon);
-
-            hexagon.x += hexagon.vx;
-            hexagon.y += hexagon.vy;
-            hexagon.phase += hexagon.phaseStep;
-            hexagon.x += (float)Math.sin(hexagon.phase) * hexagon.wobble;
-            hexagon.y += (float)Math.cos(hexagon.phase * 0.7f) * (hexagon.wobble * 0.55f);
+            hexagon.x += (hexagon.vx + (float)Math.sin(hexagon.phase) * hexagon.wobble) * frameScale;
+            hexagon.y += (hexagon.vy + (float)Math.cos(hexagon.phase * 0.7f) * (hexagon.wobble * 0.55f)) * frameScale;
+            hexagon.phase += hexagon.phaseStep * frameScale;
             wrap(hexagon);
         }
 
-        backgroundPhase += 0.008f;
-        if (backgroundPhase > 6.28f) {
-            backgroundPhase -= 6.28f;
-        }
-
         for (BackgroundGlow glow : backgroundGlows) {
-            glow.update();
+            glow.update(frameScale);
         }
     }
 
-    private void drawAnimatedBackground(Graphics2D graphics) {
+    private void drawAnimatedBackground(Graphics2D graphics, float frameScale) {
         graphics.setColor(Color.BLACK);
         graphics.fillRect(0, 0, width, height);
 
+        backgroundPhase += 0.008f * frameScale;
+        if (backgroundPhase > TWO_PI) {
+            backgroundPhase -= TWO_PI;
+        }
+
         drawGradientLayers(graphics);
+        graphics.setComposite(AlphaComposite.SrcOver);
         drawBackgroundGlows(graphics);
     }
 
@@ -163,62 +207,54 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
         float pulsePrimary = (float)Math.sin(backgroundPhase) * 0.5f + 0.5f;
         float pulseSec = (float)Math.sin(backgroundPhase * 0.7f) * 0.5f + 0.5f;
 
-        int centerX = width / 2;
-        int centerY = height / 2;
-        float maxDist = (float)Math.sqrt(centerX * centerX + centerY * centerY);
-
-        Point2D.Float center = new Point2D.Float(centerX, centerY);
-        float radiusBase = maxDist * (0.3f + pulsePrimary * 0.2f);
-
-        float[] fractions = {0f, 0.4f, 1f};
-        Color[] colors = {
-            new Color(
-                clamp((int)(50 + pulsePrimary * 80), 0, 255),
-                clamp((int)(100 + pulsePrimary * 100), 0, 255),
-                clamp((int)(150 + pulseSec * 80), 0, 255),
-                30
-            ),
-            new Color(
-                clamp((int)(20 + pulseSec * 40), 0, 255),
-                clamp((int)(50 + pulsePrimary * 60), 0, 255),
-                clamp((int)(100 + pulseSec * 100), 0, 255),
-                15
-            ),
-            new Color(0, 0, 0, 0)
-        };
-
-        RadialGradientPaint gradientPaint = new RadialGradientPaint(center, radiusBase, fractions, colors);
-        graphics.setPaint(gradientPaint);
-        graphics.fillRect(0, 0, width, height);
+        // The pre-rendered layers use their maximum radii, so the pulse scales them down:
+        float radiusPrimary = maxDistanceFromCenter * (0.3f + pulsePrimary * 0.2f);
+        drawGradientLayer(graphics,
+                          gradientLayerPrimary,
+                          primaryLayerMaxRadius,
+                          radiusPrimary,
+                          GRADIENT_PULSE_FLOOR + (1f - GRADIENT_PULSE_FLOOR) * pulsePrimary);
 
         float pulse2 = (float)Math.sin(backgroundPhase * 1.5f) * 0.5f + 0.5f;
-        float radiusSecondary = maxDist * (0.15f + pulse2 * 0.1f);
+        float radiusSecondary = maxDistanceFromCenter * (0.15f + pulse2 * 0.1f);
+        drawGradientLayer(graphics,
+                          gradientLayerSecondary,
+                          secondaryLayerMaxRadius,
+                          radiusSecondary,
+                          GRADIENT_PULSE_FLOOR + (1f - GRADIENT_PULSE_FLOOR) * pulse2);
+    }
 
-        Color[] colors2 = {
-            new Color(
-                clamp((int)(80 + pulse2 * 100), 0, 255),
-                clamp((int)(150 + pulseSec * 50), 0, 255),
-                clamp((int)(200 + pulsePrimary * 50), 0, 255),
-                20
-            ),
-            new Color(100, 180, 255, 0)
-        };
+    /**
+     * Blits one pre-rendered gradient layer at the current pulse radius and intensity.
+     * The two AlphaComposite.getInstance() calls below are the only per-frame allocations
+     * in the entire render loop (two small objects, bounded per frame) — everything else
+     * is blits of cached artwork. Graphics has no float-coordinate drawImage overload, so
+     * positioning goes through a scratch AffineTransform, which also keeps the pulse motion
+     * subpixel-smooth instead of snapping to whole pixels.
+     */
+    private void drawGradientLayer(Graphics2D graphics,
+                                   BufferedImage layer,
+                                   float layerMaxRadius,
+                                   float radius,
+                                   float alpha) {
+        if (layer == null || radius <= 0f || layerMaxRadius <= 0f) {
+            return;
+        }
+        graphics.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
 
-        float[] fractions2 = {0f, 1f};
-        RadialGradientPaint gradientPaint2 = new RadialGradientPaint(center, radiusSecondary, fractions2, colors2);
-        graphics.setPaint(gradientPaint2);
-        graphics.fillRect(0, 0, width, height);
+        float scale = radius / layerMaxRadius;
+        float halfScaledImage = (layer.getWidth() / 2f) * scale; // keep the layer's center on screen center
+        layerTransform.setToIdentity();
+        layerTransform.translate(centerX - halfScaledImage, centerY - halfScaledImage);
+        layerTransform.scale(scale, scale);
+        graphics.drawImage(layer, layerTransform, null);
     }
 
     private void drawBackgroundGlows(Graphics2D graphics) {
         for (BackgroundGlow glow : backgroundGlows) {
             float intensity = (float)Math.sin(glow.phase) * 0.5f + 0.5f;
-            graphics.setColor(new Color(
-                clamp((int)(100 * intensity), 0, 255),
-                clamp((int)(150 * intensity), 0, 255),
-                clamp((int)(200 * intensity), 0, 255),
-                clamp((int)(40 * intensity), 0, 255)
-            ));
+            int lutIndex = Math.min(GLOW_LUT_SIZE - 1, Math.round(intensity * (GLOW_LUT_SIZE - 1)));
+            graphics.setColor(GLOW_COLORS[lutIndex]);
 
             int glowRadius = (int)(100 + intensity * 100);
             graphics.fillOval(
@@ -234,6 +270,8 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
     public void stop() {
         hexagons.clear();
         backgroundGlows.clear();
+        releaseCachedArtwork();
+        clock.reset();
     }
 
     private FloatingHexagon createHexagon() {
@@ -254,6 +292,101 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
             0.55f + (RANDOM.nextFloat() * 0.45f));
     }
 
+    /**
+     * Pre-renders one hexagon's fill + outline at its exact final size and alpha. Each
+     * hexagon's color and alpha are fixed for the whole run (they derive only from
+     * initialize()-time settings), so the finished artwork can be baked once and blitted
+     * thereafter — one drawImage replaces two polygon fills, two Color allocations, and
+     * a Polygon allocation per hexagon per frame.
+     */
+    private BufferedImage renderHexagonSprite(FloatingHexagon hexagon) {
+        int side = hexagon.size * 2 + 2; // 1px margin around the rounded polygon edges
+        BufferedImage sprite = new BufferedImage(side, side, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = sprite.createGraphics();
+        try {
+            Polygon polygon = new Polygon();
+            float spriteCenter = side / 2f;
+            for (int i = 0; i < 6; i++) {
+                double angle = Math.toRadians(60.0 * i - 30.0);
+                polygon.addPoint(
+                    Math.round(spriteCenter + (float)Math.cos(angle) * hexagon.size),
+                    Math.round(spriteCenter + (float)Math.sin(angle) * hexagon.size));
+            }
+
+            int fillAlpha = clamp(Math.round(255.0f * opacity * hexagon.alphaScale), 0, 255);
+            int outlineAlpha = clamp(Math.round(255.0f * opacity * 0.45f * hexagon.alphaScale), 0, 255);
+            g.setColor(new Color(hexagonColor.getRed(), hexagonColor.getGreen(),
+                                 hexagonColor.getBlue(), fillAlpha));
+            g.fillPolygon(polygon);
+            g.setColor(new Color(255, 255, 255, outlineAlpha));
+            g.drawPolygon(polygon);
+        }
+        finally {
+            g.dispose();
+        }
+        return sprite;
+    }
+
+    /**
+     * Pre-renders the two background gradient layers at their maximum (pulse=1) radii.
+     * RadialGradientPaint with a transparent final stop is NO_CYCLE by default, so the
+     * square images only need to be as large as the gradient's diameter — pixels beyond
+     * the radius contribute nothing, exactly as in the original full-screen fillRect.
+     */
+    private void buildGradientLayers() {
+        primaryLayerMaxRadius = maxDistanceFromCenter * 0.5f;   // radius at pulsePrimary=1
+        secondaryLayerMaxRadius = maxDistanceFromCenter * 0.25f; // radius at pulse2=1
+
+        // Colors frozen at the pulse=1 state; per-frame pulsing is applied via alpha.
+        Color[] primaryColors = {
+            new Color(130, 200, 230, 30), // (50+80, 100+100, 150+80, 30)
+            new Color(60, 110, 200, 15),  // (20+40, 50+60, 100+100, 15)
+            new Color(0, 0, 0, 0)
+        };
+        Color[] secondaryColors = {
+            new Color(180, 200, 250, 20), // (80+100, 150+50, 200+50, 20)
+            new Color(100, 180, 255, 0)
+        };
+
+        gradientLayerPrimary = renderGradientLayerImage(primaryLayerMaxRadius,
+                                                        new float[]{0f, 0.4f, 1f},
+                                                        primaryColors);
+        gradientLayerSecondary = renderGradientLayerImage(secondaryLayerMaxRadius,
+                                                          new float[]{0f, 1f},
+                                                          secondaryColors);
+    }
+
+    private BufferedImage renderGradientLayerImage(float radius, float[] fractions, Color[] colors) {
+        int side = (int)Math.ceil(radius * 2f) + 2;
+        BufferedImage image = new BufferedImage(side, side, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = image.createGraphics();
+        try {
+            g.setPaint(new RadialGradientPaint(side / 2f, side / 2f, radius, fractions, colors));
+            g.fillRect(0, 0, side, side);
+        }
+        finally {
+            g.dispose();
+        }
+        return image;
+    }
+
+    private void releaseCachedArtwork() {
+        if (gradientLayerPrimary != null) {
+            gradientLayerPrimary.flush();
+            gradientLayerPrimary = null;
+        }
+        if (gradientLayerSecondary != null) {
+            gradientLayerSecondary.flush();
+            gradientLayerSecondary = null;
+        }
+        for (FloatingHexagon hexagon : hexagons) {
+            if (hexagon.sprite != null) {
+                hexagon.sprite.flush();
+                hexagon.sprite = null;
+            }
+        }
+    }
+
     private void wrap(FloatingHexagon hexagon) {
         int margin = hexagon.size;
         if (hexagon.x < -margin) {
@@ -271,19 +404,22 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
         }
     }
 
-    private Polygon createHexagonPolygon(float centerX, float centerY, int radius) {
-        Polygon polygon = new Polygon();
-        for (int i = 0; i < 6; i++) {
-            double angle = Math.toRadians(60.0 * i - 30.0);
-            polygon.addPoint(
-                Math.round(centerX + (float)Math.cos(angle) * radius),
-                Math.round(centerY + (float)Math.sin(angle) * radius));
-        }
-        return polygon;
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
-    private int clamp(int value, int min, int max) {
-        return Math.max(min, Math.min(max, value));
+    private static Color[] buildGlowColorLut() {
+        Color[] lut = new Color[GLOW_LUT_SIZE];
+        for (int i = 0; i < GLOW_LUT_SIZE; i++) {
+            float intensity = (float)i / (GLOW_LUT_SIZE - 1);
+            lut[i] = new Color(
+                clamp((int)(100 * intensity), 0, 255),
+                clamp((int)(150 * intensity), 0, 255),
+                clamp((int)(200 * intensity), 0, 255),
+                clamp((int)(40 * intensity), 0, 255)
+            );
+        }
+        return lut;
     }
 
     private static final class FloatingHexagon {
@@ -296,6 +432,8 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
         private final float phaseStep;
         private final float alphaScale;
         private float phase;
+        /** Pre-rendered fill+outline artwork, set once in initialize(). */
+        private BufferedImage sprite;
 
         private FloatingHexagon(float x, float y, float vx, float vy, int size, float wobble,
                                 float phaseStep, float alphaScale) {
@@ -324,10 +462,10 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
             this.phase = RANDOM.nextFloat() * (float)(Math.PI * 2.0);
         }
 
-        private void update() {
-            phase += speed;
-            if (phase > 6.28f) {
-                phase -= 6.28f;
+        private void update(float frameScale) {
+            phase += speed * frameScale;
+            if (phase > TWO_PI) {
+                phase -= TWO_PI;
             }
         }
     }
