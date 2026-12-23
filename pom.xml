@@ -6,7 +6,7 @@
 
     <groupId>ca.corbett</groupId>
     <artifactId>ext-mp-ai-visualizers</artifactId>
-    <version>1.0</version>
+    <version>5.0</version>
 
     <properties>
         <maven.compiler.source>25</maven.compiler.source>
@@ -18,7 +18,7 @@
         <dependency>
             <groupId>ca.corbett</groupId>
             <artifactId>musicplayer</artifactId>
-            <version>4.0</version>
+            <version>4.2</version> <!-- TODO 5.0 -->
             <scope>provided</scope>
         </dependency>
 
@@ -29,5 +29,17 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <!-- Maven's default surefire (2.12.4) silently ignores JUnit 5 tests; pin a
+                 3.x release so the test suite below actually runs: -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
+            </plugin>
+        </plugins>
+    </build>
 
 </project>
