@@ -7,12 +7,13 @@ import ca.corbett.extras.properties.IntegerProperty;
 import ca.corbett.extras.properties.LabelProperty;
 import ca.corbett.musicplayer.AppConfig;
 import ca.corbett.musicplayer.ui.VisualizationManager;
-import ca.corbett.musicplayer.ui.VisualizationTrackInfo;
+import ca.corbett.musicplayer.ui.VisualizerContext;
 
 import java.awt.AlphaComposite;
 import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Graphics2D;
+import java.awt.GraphicsConfiguration;
 import java.awt.RadialGradientPaint;
 import java.awt.RenderingHints;
 import java.awt.Transparency;
@@ -45,10 +46,11 @@ import java.util.Random;
  *       a hexagon is one scaled drawImage with a cached AlphaComposite from a lookup table.
  *       Alpha layering is preserved exactly: sprite layers are baked at their original
  *       <i>relative</i> alphas and the per-hexagon alpha is applied globally at blit time.</li>
- *   <li>Motion and pulses are elapsed-time based (FrameClock) instead of frame-count based
- *       (§4.5). The old code also fed {@code System.currentTimeMillis()} into sine phases, which
- *       as a float loses precision at epoch-second magnitudes — the accumulated clock fixes that
- *       latent aliasing too.</li>
+ *   <li>Motion and pulses advance by the host's per-frame delta
+ *       ({@link VisualizerContext#getDeltaTimeSeconds()}) instead of by frame count (§4.5).
+ *       The old code also fed {@code System.currentTimeMillis()} into sine phases, which as a
+ *       float loses precision at epoch-second magnitudes — the clamped, accumulated elapsed
+ *       time fixes that latent aliasing too.</li>
  * </ul>
  * One small visual compromise: the wireframe outline is baked into the sprite, so it scales with
  * the hexagon instead of being a fixed 1px stroke. At the outline's faint alpha this is not
@@ -70,6 +72,15 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
     /** The original per-frame motion constants were eyeballed at ~60fps; this restores
      * those same on-screen speeds under any achieved frame rate. */
     private static final float REFERENCE_FPS = 60f;
+
+    /**
+     * Upper bound on a single frame delta. The host hands us raw elapsed time
+     * (VisualizerContext.getDeltaTimeSeconds()), which after a stall (GC pause, debugger
+     * breakpoint, window occlusion) can be huge; integrating an unclamped delta would
+     * teleport every hexagon by the entire stall duration. Clamping trades a little time
+     * accuracy for stable-looking motion.
+     */
+    private static final double MAX_DELTA_SECONDS = 0.25;
 
     /** Minimum phase advance between background re-renders. The background styles animate
      * slowly enough that updating a few times a second is visually identical to every frame. */
@@ -93,7 +104,11 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
 
     private final java.util.List<Hexagon> hexagons = new ArrayList<>();
     private final Random rand = new Random();
-    private final FrameClock clock = new FrameClock();
+    /** Accumulated clamped per-frame delta, in seconds: the continuous-phase clock for the
+     *  sine-wave drift, pulses, and rotation. A double is deliberate - these visualizers can
+     *  run for days, and float accumulation degrades in precision long before anyone closes
+     *  the music player. Render-thread only. */
+    private double elapsedSeconds;
     private float bgPhase;
     private float bgLastRenderedPhase = Float.NEGATIVE_INFINITY;
 
@@ -251,7 +266,7 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
         bgStyle = ((EnumProperty<BackgroundStyle>) AppConfig.getInstance().getPropertiesManager()
                                                             .getProperty(BACKGROUND_STYLE_PROP)).getSelectedItem();
 
-        clock.reset();
+        elapsedSeconds = 0;
         releaseCachedArtwork();
         bgPhase = 0;
         bgLastRenderedPhase = Float.NEGATIVE_INFINITY;
@@ -282,16 +297,19 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
 
         // The background buffer is created lazily on the first renderFrame(), because
         // createCompatibleImage() needs the display's GraphicsConfiguration, which only
-        // arrives with the render call (§4.3/§4.4).
+        // arrives with the render call's VisualizerContext (§4.3/§4.4).
     }
 
     @Override
-    public void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo) {
-        float frameScale = clock.tick() * REFERENCE_FPS; // 1.0 at 60fps, whatever the real rate
+    public void renderFrame(VisualizerContext context) {
+        double deltaSeconds = clampDeltaSeconds(context.getDeltaTimeSeconds());
+        elapsedSeconds += deltaSeconds;
+        float frameScale = (float)deltaSeconds * REFERENCE_FPS; // 1.0 at 60fps, whatever the real rate
 
-        renderBackground(g, frameScale);
+        Graphics2D g = context.getGraphics();
+        renderBackground(g, context.getGraphicsConfiguration(), frameScale);
 
-        double time = clock.elapsedSeconds();
+        double time = elapsedSeconds;
 
         for (Hexagon hex : hexagons) {
             // Update position with gentle sine-wave drift
@@ -316,13 +334,20 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
         }
     }
 
-    private void renderBackground(Graphics2D g, float frameScale) {
+    private void renderBackground(Graphics2D g, GraphicsConfiguration graphicsConfiguration, float frameScale) {
         bgPhase += 0.002f * breezeStrength * frameScale;
 
         if (bgBuffer == null) {
             // Compatible with the actual display device: under the OpenGL pipeline this
-            // blits as a texture instead of a software copy (§4.3, §4.4):
-            bgBuffer = g.getDeviceConfiguration().createCompatibleImage(width, height, Transparency.OPAQUE);
+            // blits as a texture instead of a software copy (§4.3, §4.4). The configuration
+            // may legitimately be null on surfaces that don't expose one - the context
+            // contract says visualizers must tolerate it - so fall back to a plain image:
+            if (graphicsConfiguration != null) {
+                bgBuffer = graphicsConfiguration.createCompatibleImage(width, height, Transparency.OPAQUE);
+            }
+            else {
+                bgBuffer = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+            }
             // One Graphics2D for the life of the buffer, reused on the render thread (§4.13):
             bgGraphics = bgBuffer.createGraphics();
         }
@@ -622,6 +647,19 @@ public class FloatingHexagons_Qwen36_35B_A3B extends VisualizationManager.Visual
     public void stop() {
         hexagons.clear();
         releaseCachedArtwork();
-        clock.reset();
+        elapsedSeconds = 0;
+    }
+
+    /**
+     * Clamps the host's raw per-frame delta into a range that motion can safely integrate.
+     * nanoTime() is monotonic on supported platforms, but the negative guard costs nothing
+     * and turns a hypothetical 3am platform bug into a stationary frame instead of a
+     * backwards one.
+     */
+    private static double clampDeltaSeconds(double deltaSeconds) {
+        if (deltaSeconds > MAX_DELTA_SECONDS) {
+            return MAX_DELTA_SECONDS;
+        }
+        return Math.max(0, deltaSeconds);
     }
 }

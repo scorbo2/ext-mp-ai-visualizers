@@ -7,7 +7,7 @@ import ca.corbett.extras.properties.IntegerProperty;
 import ca.corbett.extras.properties.LabelProperty;
 import ca.corbett.musicplayer.AppConfig;
 import ca.corbett.musicplayer.ui.VisualizationManager;
-import ca.corbett.musicplayer.ui.VisualizationTrackInfo;
+import ca.corbett.musicplayer.ui.VisualizerContext;
 
 import java.awt.BasicStroke;
 import java.awt.Color;
@@ -47,7 +47,8 @@ import java.util.Random;
  *       sprite memory would exceed {@link #MAX_SPRITE_CACHE_BYTES} (a user-chosen swarm of
  *       very large hexagons — overdraw-bound regardless), the cache is declined and the
  *       particles fall back to the live unit-path rendering above.</li>
- *   <li>Motion is elapsed-time based (FrameClock) instead of frame-count based (§4.5).</li>
+ *   <li>Motion advances by the host's per-frame delta
+ *       ({@link VisualizerContext#getDeltaTimeSeconds()}) instead of by frame count (§4.5).</li>
  * </ul>
  */
 public class FloatingHexagons_Qwen36_27B_dense extends VisualizationManager.Visualizer {
@@ -65,6 +66,15 @@ public class FloatingHexagons_Qwen36_27B_dense extends VisualizationManager.Visu
     /** The original per-frame motion constants were eyeballed at ~60fps; this restores
      * those same on-screen speeds under any achieved frame rate. */
     private static final float REFERENCE_FPS = 60f;
+
+    /**
+     * Upper bound on a single frame delta. The host hands us raw elapsed time
+     * (VisualizerContext.getDeltaTimeSeconds()), which after a stall (GC pause, debugger
+     * breakpoint, window occlusion) can be huge; integrating an unclamped delta would
+     * teleport every particle by the entire stall duration. Clamping trades a little time
+     * accuracy for stable-looking motion.
+     */
+    private static final double MAX_DELTA_SECONDS = 0.25;
 
     /**
      * Cap on total per-particle sprite memory. Past this point the sprite cache is declined
@@ -96,7 +106,11 @@ public class FloatingHexagons_Qwen36_27B_dense extends VisualizationManager.Visu
     private int height;
     private HexParticle[] particles;
     private Random rng;
-    private final FrameClock clock = new FrameClock();
+    /** Accumulated clamped per-frame delta, in seconds: the continuous-phase clock for the
+     *  breeze and pulse phases. A double is deliberate - these visualizers can run for days,
+     *  and float accumulation degrades in precision long before anyone closes the music
+     *  player. Render-thread only. */
+    private double elapsedSeconds;
 
     // Configuration values (reloaded on initialize)
     private int count;
@@ -170,7 +184,7 @@ public class FloatingHexagons_Qwen36_27B_dense extends VisualizationManager.Visu
         palette = ((EnumProperty<Palette>) AppConfig.getInstance().getPropertiesManager()
                                                     .getProperty(PALETTE_PROP)).getSelectedItem();
 
-        clock.reset();
+        elapsedSeconds = 0;
         releaseCachedArtwork();
         bgPhase = 0;
 
@@ -271,9 +285,11 @@ public class FloatingHexagons_Qwen36_27B_dense extends VisualizationManager.Visu
     }
 
     @Override
-    public void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo) {
-        float frameScale = clock.tick() * REFERENCE_FPS; // 1.0 at 60fps, whatever the real rate
-        double elapsedSeconds = clock.elapsedSeconds();
+    public void renderFrame(VisualizerContext context) {
+        double deltaSeconds = clampDeltaSeconds(context.getDeltaTimeSeconds());
+        elapsedSeconds += deltaSeconds;
+        float frameScale = (float)deltaSeconds * REFERENCE_FPS; // 1.0 at 60fps, whatever the real rate
+        Graphics2D g = context.getGraphics();
         bgPhase += 0.002 * frameScale;
 
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -330,7 +346,20 @@ public class FloatingHexagons_Qwen36_27B_dense extends VisualizationManager.Visu
         }
         releaseCachedArtwork();
         particles = null;
-        clock.reset();
+        elapsedSeconds = 0;
+    }
+
+    /**
+     * Clamps the host's raw per-frame delta into a range that motion can safely integrate.
+     * nanoTime() is monotonic on supported platforms, but the negative guard costs nothing
+     * and turns a hypothetical 3am platform bug into a stationary frame instead of a
+     * backwards one.
+     */
+    private static double clampDeltaSeconds(double deltaSeconds) {
+        if (deltaSeconds > MAX_DELTA_SECONDS) {
+            return MAX_DELTA_SECONDS;
+        }
+        return Math.max(0, deltaSeconds);
     }
 
     private void releaseCachedArtwork() {

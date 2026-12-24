@@ -18,7 +18,7 @@
         <dependency>
             <groupId>ca.corbett</groupId>
             <artifactId>musicplayer</artifactId>
-            <version>4.2</version> <!-- TODO 5.0 -->
+            <version>5.0</version>
             <scope>provided</scope>
         </dependency>
 

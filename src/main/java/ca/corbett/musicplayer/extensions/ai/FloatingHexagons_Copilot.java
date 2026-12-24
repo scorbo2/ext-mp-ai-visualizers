@@ -8,7 +8,7 @@ import ca.corbett.extras.properties.IntegerProperty;
 import ca.corbett.extras.properties.LabelProperty;
 import ca.corbett.musicplayer.AppConfig;
 import ca.corbett.musicplayer.ui.VisualizationManager;
-import ca.corbett.musicplayer.ui.VisualizationTrackInfo;
+import ca.corbett.musicplayer.ui.VisualizerContext;
 
 import java.awt.AlphaComposite;
 import java.awt.Color;
@@ -30,8 +30,9 @@ import java.util.Random;
  * Performance pass (visualizer_improvements.md §4.13): the two pulsing radial gradients
  * and every hexagon's fill/outline artwork are pre-rendered into cached images once in
  * initialize(), so the render loop is black-fill + image blits only — no per-frame
- * gradient rasterization, no per-frame Color/Polygon/Paint allocations. Motion is
- * elapsed-time based (FrameClock) rather than frame-count based.
+ * gradient rasterization, no per-frame Color/Polygon/Paint allocations. Motion advances by
+ * the host's per-frame delta (VisualizerContext.getDeltaTimeSeconds()) rather than by frame
+ * count, so the on-screen speed is the same whatever frame rate is achieved.
  * <p>
  * One deliberate visual compromise: the gradient layers pulse in intensity (via global
  * alpha) instead of shifting hue, because hue-shifting would require re-rasterizing the
@@ -53,6 +54,15 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
     private static final float REFERENCE_FPS = 60f;
     private static final float TWO_PI = (float) (Math.PI * 2.0);
 
+    /**
+     * Upper bound on a single frame delta. The host hands us raw elapsed time
+     * (VisualizerContext.getDeltaTimeSeconds()), which after a stall (GC pause, debugger
+     * breakpoint, window occlusion) can be huge; integrating an unclamped delta would
+     * teleport every hexagon by the entire stall duration. Clamping trades a little time
+     * accuracy for stable-looking motion.
+     */
+    private static final double MAX_DELTA_SECONDS = 0.25;
+
     /** Floor for the gradient layers' intensity pulse. The pre-rendered layers use the
      * brightest (pulse=1) colors, so alpha modulates between this floor and 1.0 — the
      * layers never fully disappear, matching the original's always-visible base glow. */
@@ -64,8 +74,6 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
     private static final Color[] GLOW_COLORS = buildGlowColorLut();
 
     private static final Random RANDOM = new Random();
-
-    private final FrameClock clock = new FrameClock();
 
     private Color hexagonColor;
     private int count;
@@ -137,7 +145,6 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
         minSize = Math.max(4, minSize);
         maxSize = Math.max(minSize, maxSize);
 
-        clock.reset();
         releaseCachedArtwork();
         hexagons.clear();
         backgroundGlows.clear();
@@ -165,8 +172,9 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
     }
 
     @Override
-    public void renderFrame(Graphics2D graphics, VisualizationTrackInfo trackInfo) {
-        float frameScale = clock.tick() * REFERENCE_FPS; // 1.0 at 60fps, whatever the real rate
+    public void renderFrame(VisualizerContext context) {
+        Graphics2D graphics = context.getGraphics();
+        float frameScale = (float)clampDeltaSeconds(context.getDeltaTimeSeconds()) * REFERENCE_FPS; // 1.0 at 60fps, whatever the real rate
 
         drawAnimatedBackground(graphics, frameScale);
         graphics.setComposite(AlphaComposite.SrcOver);
@@ -271,7 +279,6 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
         hexagons.clear();
         backgroundGlows.clear();
         releaseCachedArtwork();
-        clock.reset();
     }
 
     private FloatingHexagon createHexagon() {
@@ -406,6 +413,19 @@ public class FloatingHexagons_Copilot extends VisualizationManager.Visualizer {
 
     private static int clamp(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
+    }
+
+    /**
+     * Clamps the host's raw per-frame delta into a range that motion can safely integrate.
+     * nanoTime() is monotonic on supported platforms, but the negative guard costs nothing
+     * and turns a hypothetical 3am platform bug into a stationary frame instead of a
+     * backwards one.
+     */
+    private static double clampDeltaSeconds(double deltaSeconds) {
+        if (deltaSeconds > MAX_DELTA_SECONDS) {
+            return MAX_DELTA_SECONDS;
+        }
+        return Math.max(0, deltaSeconds);
     }
 
     private static Color[] buildGlowColorLut() {
