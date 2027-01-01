@@ -44,6 +44,13 @@ class VisualizerRenderSmokeTest {
     private static final double STALL_DELTA_SECONDS = 30.0;
     private static final int STALL_FRAME_INDEX = 5;
 
+    /**
+     * The VisualizerData generation these test frames claim to carry. Nothing loads or changes
+     * tracks here, so every frame legitimately comes from one snapshot; the visualizers' optional
+     * generation-change resets therefore never fire mid-burst, matching real continuous playback.
+     */
+    private static final long SINGLE_SNAPSHOT_GENERATION = 1L;
+
     @BeforeAll
     static void registerExtensionConfigProperties() {
         // Mirror the application's startup flow: the extension is added to the extension
@@ -96,6 +103,7 @@ class VisualizerRenderSmokeTest {
      * data exists yet (the neutral SpectrumAudioAnalysis/WaveformPeaksAccess instances report
      * unavailability and zeros, exactly as AudioPanel does before the first decode), and no
      * display configuration (null - the context contract says visualizers must tolerate it).
+     * All frames share one generation, as they would during uninterrupted playback of one track.
      */
     private static VisualizerContext newContext(Graphics2D graphics, int frame) {
         double deltaSeconds = (frame == STALL_FRAME_INDEX) ? STALL_DELTA_SECONDS : NORMAL_DELTA_SECONDS;
@@ -104,6 +112,7 @@ class VisualizerRenderSmokeTest {
                                      null,
                                      new SpectrumAudioAnalysis(null),
                                      new WaveformPeaksAccess(null),
+                                     SINGLE_SNAPSHOT_GENERATION,
                                      null,
                                      frameTimeNanos,
                                      deltaSeconds,
